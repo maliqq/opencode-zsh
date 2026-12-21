@@ -1,0 +1,93 @@
+#!/bin/sh
+# Read-only macOS health snapshot for `ai` / manual use.
+# No arguments; prints concise, labeled, colored sections plus an anomaly summary.
+
+if [ -n "${NO_COLOR:-}" ]; then
+  Z=""; B=""; C=""; Y=""; R=""; G=""
+else
+  Z=$(printf '\033[0m')
+  B=$(printf '\033[1m')
+  C=$(printf '\033[1;36m')
+  Y=$(printf '\033[1;33m')
+  R=$(printf '\033[1;31m')
+  G=$(printf '\033[1;32m')
+fi
+_hdr() { printf '\n%s%s%s\n' "$C" "$1" "$Z"; }
+
+batt=$(system_profiler SPPowerDataType 2>/dev/null)
+soc=$(printf '%s\n' "$batt" | awk -F': ' '/State of Charge/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+cond=$(printf '%s\n' "$batt" | awk -F': ' '/Condition/ {print $2; exit}')
+cap=$(printf '%s\n' "$batt" | awk -F': ' '/Maximum Capacity/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+charging=$(printf '%s\n' "$batt" | awk -F': ' '/Charging:/ {print $2; exit}')
+smart=$(diskutil info disk0 2>/dev/null | awk -F': *' '/SMART Status/ {print $2; exit}')
+swapused=$(sysctl -n vm.swapusage 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="used"){gsub(/M/,"",$(i+2)); print $(i+2)}}}')
+swaptotal=$(sysctl -n vm.swapusage 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="total"){gsub(/M/,"",$(i+2)); print $(i+2)}}}')
+memfree=$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+cores=$(sysctl -n hw.ncpu 2>/dev/null)
+ram=$(awk -v b="$(sysctl -n hw.memsize 2>/dev/null)" 'BEGIN { printf "%.0f GB", b/1073741824 }')
+
+_ps_colored() {
+  awk -v r="$R" -v y="$Y" -v b="$B" -v z="$Z" '
+    NR == 1 { printf "%s%s%s\n", b, $0, z; next }
+    { c = $2 + 0
+      if (c >= 40) printf "%s%s%s\n", r, $0, z
+      else if (c >= 25) printf "%s%s%s\n", y, $0, z
+      else print
+    }'
+}
+
+printf '%s== system%s\n' "$C" "$Z"
+printf '%s\n' "$(sw_vers 2>/dev/null | tr '\n' ' ')"
+uptime
+printf '%sCPU cores:%s %s  %sRAM total:%s %s\n' "$B" "$Z" "$cores" "$B" "$Z" "$ram"
+
+_hdr "== disk"
+df -h / 2>/dev/null | tail -1
+
+_hdr "== memory"
+printf '%sMemory free:%s %s%%\n' "$B" "$Z" "${memfree:-unknown}"
+sysctl -n vm.swapusage 2>/dev/null
+vm_stat 2>/dev/null | grep -E 'Pages free|Pages active|Pages wired' | head -3
+
+_hdr "== battery"
+printf '%s\n' "$batt" | grep -E 'Cycle Count|Condition|Maximum Capacity|State of Charge|Charging|Connected' | sed 's/^ *//'
+
+_hdr "== storage"
+printf 'SMART status: %s\n' "${smart:-unknown}"
+
+_hdr "== thermal"
+pmset -g therm 2>/dev/null | grep -E 'Note:' | head -4
+
+_hdr "== processes: top 12 by CPU"
+ps -Ao pid,%cpu,%mem,etime,comm -r 2>/dev/null | head -13 | _ps_colored
+
+_hdr "== processes: top 6 by memory"
+ps -Ao pid,%cpu,%mem,etime,comm -m 2>/dev/null | head -7 | _ps_colored
+
+_hdr "== processes: summary"
+zombies=$(ps -Ao stat= | grep -c '^Z' | tr -d ' ')
+highcpu=$(ps -Ao %cpu= | awk '$1+0 >= 25 {n++} END {print n+0}')
+printf 'zombie/defunct: %s\n' "$( [ "$zombies" -gt 0 ] && printf '%s%s%s' "$R" "$zombies" "$Z" || printf '%s' "$zombies" )"
+printf '%shigh-cpu (>=25%%):%s %s\n' "$B" "$Z" "$highcpu"
+printf 'total processes: %s\n' "$(ps -Ao pid= | wc -l | tr -d ' ')"
+
+_hdr "== anomalies"
+load=$(uptime | sed 's/.*load averages: //; s/ .*//')
+awk -v l="$load" -v c="$cores" -v y="$Y" -v z="$Z" 'BEGIN { if (c > 0 && l / c > 0.75) printf "%shigh load: %s over %s cores%s\n", y, l, c, z }'
+ps -Ao %cpu=,comm= -r 2>/dev/null | awk -v y="$Y" -v r="$R" -v z="$Z" '$1+0 >= 25 { printf "%s%s: %s (%s%%)%s\n", ($1+0 >= 40 ? r : y), "high CPU", $2, $1, z; n++ } n >= 5 { exit }'
+if [ -n "$soc" ] && [ "$soc" -lt 20 ] 2>/dev/null; then
+  printf '%sbattery low: %s%% (charging: %s)%s\n' "$Y" "$soc" "${charging:-unknown}" "$Z"
+fi
+if [ -n "$cond" ] && [ "$cond" != "Normal" ]; then printf '%sbattery condition: %s%s\n' "$R" "$cond" "$Z"; fi
+if [ -n "$cap" ] && [ "$cap" -lt 80 ] 2>/dev/null; then printf '%sbattery capacity low: %s%%%s\n' "$R" "$cap" "$Z"; fi
+if [ -n "$swapused" ] && [ -n "$swaptotal" ] && [ "$swaptotal" -gt 0 ] 2>/dev/null; then
+  awk -v u="$swapused" -v t="$swaptotal" -v y="$Y" -v z="$Z" 'BEGIN { if (u / t > 0.5) printf "%sswap usage high: %.0f%% (%sM of %sM)%s\n", y, u/t*100, u, t, z }'
+fi
+if [ -n "$memfree" ] && [ "$memfree" -lt 20 ] 2>/dev/null; then printf '%smemory free low: %s%%%s\n' "$R" "$memfree" "$Z"; fi
+therm_other=$(pmset -g therm 2>/dev/null | grep -vE '^Note: No |^$')
+if [ -n "$therm_other" ]; then
+  printf '%sthermal/power warning: %s%s\n' "$R" "$therm_other" "$Z"
+fi
+if [ -n "$smart" ] && [ "$smart" != "Verified" ]; then printf '%sSMART not verified: %s%s\n' "$R" "$smart" "$Z"; fi
+panics=$(ls /Library/Logs/DiagnosticReports 2>/dev/null | grep -ciE 'panic|watchdog')
+printf 'panics: %s  recent app crashes: %s\n' "$panics" "$(ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head -3 | tr '\n' ' ')"
